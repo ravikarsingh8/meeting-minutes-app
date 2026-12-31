@@ -1,7 +1,7 @@
 """Meeting Minutes & Transcript Generator - Streamlit app.
 
 Upload a meeting recording, add optional context, and download formatted Word
-Meeting Minutes and a cleaned transcript. Audio is transcribed by Google Gemini.
+Meeting Minutes and a cleaned transcript. Audio is transcribed by Grok (default) or Google Gemini.
 """
 import hmac
 import os
@@ -9,6 +9,7 @@ import tempfile
 
 import streamlit as st
 
+import grok
 import pipeline
 from pipeline import (
     DEFAULT_GEMINI_MODEL,
@@ -59,36 +60,52 @@ def _check_passcode():
     st.stop()
 
 
-def _resolve_api_key():
+def _resolve_grok_server_key():
+    """XAI_API_KEY (or GROK_API_KEY), from Streamlit Secrets first, then the environment."""
+    names = ("XAI_API_KEY", "GROK_API_KEY")
+    try:
+        for name in names:
+            value = st.secrets.get(name, "")
+            if value and str(value).strip():
+                return str(value).strip()
+    except Exception:
+        pass
+    for name in names:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _resolve_api_key(provider):
     """Server-side key if configured; otherwise a masked sidebar field for local testing."""
-    key = _secret("GOOGLE_API_KEY")
+    is_grok = provider == grok.PROVIDER_GROK
+    key = _resolve_grok_server_key() if is_grok else _secret("GOOGLE_API_KEY")
     if key:
         return key
+    label = "Grok API key" if is_grok else "Gemini API key"
     with st.sidebar:
-        st.subheader("Gemini API key")
-        st.caption("No server key is configured, so enter a Gemini API key for this session. "
+        st.subheader(label)
+        st.caption(f"No server key is configured, so enter a {'Grok' if is_grok else 'Gemini'} API key for this session. "
                    "On the hosted app this is stored in Secrets and colleagues never see this box.")
-        return st.text_input("Gemini API key", type="password", key="session_api_key").strip()
+        return st.text_input(label, type="password",
+                             key="session_grok_api_key" if is_grok else "session_api_key").strip()
 
 
 # ---------------------------------------------------------------------------
 # Page
 # ---------------------------------------------------------------------------
 _check_passcode()
-api_key = _resolve_api_key()
-
 st.title("📝 Meeting Minutes & Transcript Generator")
 st.caption("Upload a meeting recording and get professionally formatted Meeting Minutes and a cleaned transcript in Word.")
 
-if not api_key:
-    st.warning("The Gemini API key is not configured yet. Please contact the app owner, "
-               "or enter a key in the sidebar for local testing.")
+key_notice = st.empty()
 
 st.subheader("1. Upload Audio")
 uploaded = st.file_uploader(
     "Choose a meeting recording",
     type=SUPPORTED_EXTENSIONS,
-    help="Supported formats: MP3, WAV, M4A, MPEG, OGG, FLAC, AAC, MP4, WEBM. Maximum 1 GB.",
+    help="Supported formats: MP3, WAV, M4A, MPEG, OGG, FLAC, AAC, MP4, WEBM. Maximum 500 MB.",
 )
 
 st.subheader("2. Meeting Context (Optional)")
@@ -122,12 +139,30 @@ with o2:
     want_transcript = st.checkbox("Generate Cleaned Transcript (.docx)", value=True)
 
 with st.expander("Advanced Settings"):
+    provider = st.selectbox("AI provider", [grok.PROVIDER_GROK, grok.PROVIDER_GEMINI], index=0, key="provider")
+    is_grok = provider == grok.PROVIDER_GROK
+    provider_name = "Grok" if is_grok else "Gemini"
     language = st.selectbox("Language hint", LANGUAGE_OPTIONS, index=0)
-    model_choice = st.selectbox("Gemini model", GEMINI_MODEL_CHOICES + [CUSTOM_MODEL], index=0)
-    if model_choice == CUSTOM_MODEL:
-        gemini_model = st.text_input("Custom Gemini model ID", value=DEFAULT_GEMINI_MODEL).strip()
+    if is_grok:
+        model_choice = st.selectbox("Grok model", grok.GROK_MODEL_CHOICES + [CUSTOM_MODEL], index=0,
+                                    key="grok_model_choice")
+        if model_choice == CUSTOM_MODEL:
+            gemini_model = st.text_input("Custom Grok model ID", value=grok.DEFAULT_GROK_MODEL,
+                                         key="custom_grok_model").strip()
+        else:
+            gemini_model = model_choice
     else:
-        gemini_model = model_choice
+        model_choice = st.selectbox("Gemini model", GEMINI_MODEL_CHOICES + [CUSTOM_MODEL], index=0,
+                                    key="gemini_model_choice")
+        if model_choice == CUSTOM_MODEL:
+            gemini_model = st.text_input("Custom Gemini model ID", value=DEFAULT_GEMINI_MODEL).strip()
+        else:
+            gemini_model = model_choice
+
+api_key = _resolve_api_key(provider)
+if not api_key:
+    key_notice.warning(f"The {provider_name} API key is not configured yet. Please contact the app owner, "
+                       "or enter a key in the sidebar for local testing.")
 
 generate = st.button("Generate Minutes & Transcript", type="primary", use_container_width=True)
 
@@ -150,11 +185,11 @@ if generate:
     if uploaded is None:
         errors.append("Please upload an audio file first.")
     if not api_key:
-        errors.append("No Gemini API key is available.")
+        errors.append(f"No {provider_name} API key is available.")
     if not (want_minutes or want_transcript):
         errors.append("Please tick at least one output: Meeting Minutes or Cleaned Transcript.")
     if not gemini_model:
-        errors.append("Please choose a Gemini model in Advanced Settings.")
+        errors.append(f"Please choose a {provider_name} model in Advanced Settings.")
     try:
         s = pipeline.parse_timestamp_to_seconds(start_time)
         e = pipeline.parse_timestamp_to_seconds(end_time)
@@ -167,12 +202,20 @@ if generate:
             st.error(err)
     else:
         st.session_state.pop("result", None)
+        st.session_state.pop("raw_transcript", None)
         progress_bar = st.progress(0, text="Starting...")
         status = st.status("Working on your recording...", expanded=True)
 
         def on_progress(pct, message):
             progress_bar.progress(int(pct), text=f"{int(pct)}% · {message}")
             status.write(message)
+
+        def keep_raw(raw):
+            st.session_state["raw_transcript"] = raw
+
+        extra = {}
+        if is_grok:
+            extra = {"provider": "grok", "base_url": _secret("XAI_BASE_URL"), "on_raw_transcript": keep_raw}
 
         tmp_dir = tempfile.mkdtemp(prefix="mm_upload_")
         try:
@@ -191,9 +234,13 @@ if generate:
                 want_transcript=want_transcript,
                 progress=on_progress,
                 work_root=tmp_dir,
+                **extra,
             )
             st.session_state["result"] = result
-            if result.get("no_match"):
+            if result.get("partial"):
+                progress_bar.progress(100, text="Finished with a problem: transcript available")
+                status.update(label="Processing incomplete; transcript available below.", state="error", expanded=False)
+            elif result.get("no_match"):
                 progress_bar.progress(100, text="Finished: no matching discussion found")
                 status.update(label="No matching discussion found", state="complete", expanded=False)
             else:
@@ -219,6 +266,8 @@ if result:
     if result.get("no_match"):
         st.warning(result.get("message", "No matching discussion was found."))
     elif result.get("ok"):
+        if result.get("partial"):
+            st.warning(result.get("message", "Processing was incomplete."))
         st.subheader("5. Download")
         d1, d2 = st.columns(2)
         with d1:
@@ -248,14 +297,19 @@ if result:
         with tabs[0]:
             if result.get("minutes_text"):
                 st.markdown(result["minutes_text"])
+            elif result.get("partial"):
+                st.caption("Meeting Minutes could not be created.")
             else:
                 st.caption("Meeting Minutes were not requested.")
         with tabs[1]:
             if result.get("transcript_text"):
+                if result.get("transcript_is_raw"):
+                    st.caption("This is the original transcript, before AI cleaning.")
                 st.markdown(result["transcript_text"])
             else:
                 st.caption("The transcript was not requested.")
 
 st.divider()
-st.caption("Audio is sent securely to Google Gemini for transcription and deleted from Gemini's storage "
-           "as soon as processing finishes. Please review names, figures and action items before sharing.")
+st.caption("Audio is sent securely to the selected AI provider (Grok by default, or Google Gemini) for transcription. "
+           "Files uploaded to Gemini's file storage are deleted as soon as processing finishes. "
+           "Please review names, figures and action items before sharing.")

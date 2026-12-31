@@ -749,7 +749,7 @@ def _report(progress, pct, message):
 def run_pipeline(audio_path, original_filename=None, user_context="", start_time="", end_time="",
                  focus_topic="", language="Auto-detect", gemini_model=DEFAULT_GEMINI_MODEL,
                  api_key="", want_minutes=True, want_transcript=True, client=None, progress=None,
-                 work_root=None):
+                 work_root=None, provider="gemini", base_url="", on_raw_transcript=None):
     """Run the whole flow and return a result dict.
 
     progress(percent, message) is called at each milestone.
@@ -758,6 +758,19 @@ def run_pipeline(audio_path, original_filename=None, user_context="", start_time
                  minutes_filename, transcript_filename, focus_topic, time_range, gemini_file_deleted.
     The uploaded Gemini file and all temporary audio files are removed in finally blocks.
     """
+    if provider in ("grok", "Grok (xAI)"):
+        import grok
+        return grok.run_grok_pipeline(
+            audio_path, original_filename=original_filename, user_context=user_context,
+            start_time=start_time, end_time=end_time, focus_topic=focus_topic, language=language,
+            grok_model=gemini_model if gemini_model != DEFAULT_GEMINI_MODEL else grok.DEFAULT_GROK_MODEL,
+            api_key=api_key, want_minutes=want_minutes, want_transcript=want_transcript,
+            client=client, progress=progress, work_root=work_root, base_url=base_url,
+            on_raw_transcript=on_raw_transcript,
+        )
+    if provider not in ("gemini", "Gemini (Google)"):
+        raise ValueError(f"Unknown provider: {provider}")
+
     if not (want_minutes or want_transcript):
         raise ValueError("Please tick at least one output: Meeting Minutes or Cleaned Transcript.")
     if not os.path.exists(audio_path):
